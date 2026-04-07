@@ -1,21 +1,17 @@
-use std::io;
+use std::io::{self, Error};
 
 use etherparse::{IpNumber, Ipv4HeaderSlice, TcpHeaderSlice};
 
-#[derive(Default)]
 pub enum State {
-    Closed,
-    #[default]
-    Listen,
     SynRcvd,
     Estab,
 }
 
-#[derive(Default)]
 pub struct Connection {
     state: State,
     send: SendSequenceSpace,
     recv: RecvSequenceSpace,
+    ip_header: etherparse::Ipv4Header,
 }
 
 impl Connection {
@@ -31,7 +27,7 @@ impl Connection {
         }
 
         let iss = 0;
-        let c = Connection {
+        let mut c = Connection {
             state: State::SynRcvd,
             send: SendSequenceSpace {
                 iss,
@@ -50,6 +46,14 @@ impl Connection {
                 up: false,
                 irs: tcph.sequence_number(),
             },
+            ip_header: etherparse::Ipv4Header::new(
+                0,
+                64,
+                IpNumber::TCP,
+                iph.destination(),
+                iph.source(),
+            )
+            .unwrap(),
         };
 
         let mut syn_ack = etherparse::TcpHeader::new(
@@ -61,19 +65,14 @@ impl Connection {
         syn_ack.acknowledgment_number = c.recv.nxt;
         syn_ack.syn = true;
         syn_ack.ack = true;
-
-        let ip_header = etherparse::Ipv4Header::new(
-            syn_ack.header_len_u16(),
-            64,
-            IpNumber::TCP,
-            iph.destination(),
-            iph.source(),
-        )
-        .unwrap();
+        // 0 is for data which is empty in this case
+        c.ip_header
+            .set_payload_len(syn_ack.header_len() + 0)
+            .expect("failed to set payload len for ip header");
 
         let unwritten = {
             let mut unwritten = &mut buf[..];
-            ip_header
+            c.ip_header
                 .write(&mut unwritten)
                 .expect("failed to write ip header");
             syn_ack
@@ -94,8 +93,62 @@ impl Connection {
         tcph: TcpHeaderSlice<'_>,
         data: &[u8],
     ) -> io::Result<()> {
-        unimplemented!()
+        if !valid_ack(self.send.una, tcph.acknowledgment_number(), self.send.nxt) {
+            return Ok(());
+        }
+
+        let seqn = tcph.sequence_number();
+        if tcph.syn() || tcph.fin() {
+            if !valid_seq(
+                self.recv.nxt,
+                (seqn, seqn + data.len() as u32),
+                self.recv.wnd,
+            ) {
+                return Ok(());
+            }
+        }
+
+        if !valid_seq(
+            self.recv.nxt,
+            (seqn, seqn + data.len() as u32 - 1),
+            self.recv.wnd,
+        ) {
+            return Ok(());
+        }
+
+        match self.state {
+            State::SynRcvd => {
+                // expected ack for our syn
+                Ok(())
+            }
+            State::Estab => todo!(),
+        }
     }
+}
+
+/// acceptable sequence check
+/// RCV.NXT =< SEG.SEQ < RCV.NXT+RCV.WND
+/// or
+/// RCV.NXT =< SEG.SEQ+SEG.LEN-1 < RCV.NXT+RCV.WND
+///
+/// first and last sequence numbers can be the same in case of no data
+fn valid_seq(nxt: u32, (first_seq, last_seq): (u32, u32), wnd: u16) -> bool {
+    if wnd == 0 {
+        return first_seq == nxt;
+    }
+    let first_seq_distance = first_seq.wrapping_sub(nxt);
+    let last_seq_distance = last_seq.wrapping_sub(nxt);
+
+    first_seq_distance < wnd.into() || last_seq_distance < wnd.into()
+}
+
+/// acceptable ack check
+/// SND.UNA < SEG.ACK =< SND.NXT
+fn valid_ack(una: u32, ack: u32, nxt: u32) -> bool {
+    let ack_distance = ack.wrapping_sub(una);
+    let nxt_distance = nxt.wrapping_sub(una);
+    // 0 < (ack - una) <= (nxt - una), all mod 2^32
+    ack_distance > 0 && ack_distance <= nxt_distance
 }
 
 /// State of the send sequence space (RFC 793 S3.2 F4)
@@ -111,7 +164,6 @@ impl Connection {
 /// 3 - sequence numbers allowed for new data transmission
 /// 4 - future sequence numbers which are not yet allowed
 /// ```
-#[derive(Default)]
 struct SendSequenceSpace {
     /// SND.UNA - send unacknowledged
     una: u32,
@@ -141,7 +193,6 @@ struct SendSequenceSpace {
 /// 2 - sequence numbers allowed for new reception
 /// 3 - future sequence numbers which are not yet allowed
 /// ```
-#[derive(Default)]
 struct RecvSequenceSpace {
     /// RCV.NXT - receive next
     nxt: u32,
